@@ -11,6 +11,8 @@ Board: Arduino Nano, Processor: ATmega328P (Old Bootloader)
 | IRremote | 4.7.1 | Library Manager |
 | RTClib | 2.1.4 | Library Manager (requires Adafruit BusIO 1.17.4) |
 
+Oversample library is from: https://github.com/stylesuxx/oversample
+
 Arduino AVR Boards core: 1.8.8
 
 With arduino-cli, `sketch.yaml` installs and uses exactly these versions:
