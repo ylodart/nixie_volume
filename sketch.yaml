@@ -1,0 +1,13 @@
+# Build profile for arduino-cli: arduino-cli compile --profile nano
+# Pins the core and Library Manager library versions this sketch was last built with.
+# Oversample is vendored in src/ and is not listed here.
+profiles:
+  nano:
+    fqbn: arduino:avr:nano:cpu=atmega328old
+    platforms:
+      - platform: arduino:avr (1.8.8)
+    libraries:
+      - IRremote (4.7.1)
+      - RTClib (2.1.4)
+      - Adafruit BusIO (1.17.4)
+default_profile: nano

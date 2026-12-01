@@ -1,7 +1,7 @@
 /*
   nixie tube volume display program for arduino nano
 
-  reads position of ganged logarithmic volume pot and displays linear value (uses averaging to prevent jumping back and forth between two values)
+  reads position of ganged logarithmic volume pot and displays linear value (uses oversampling, a moving average, and hysteresis to prevent jumping back and forth between two values)
   gets codes from apple remote and controls motorized volume 
   to program, select board: Nano and processor: Atmega328P (old bootloader)
 
@@ -9,14 +9,14 @@
   avrdude: ser_open(): can't set com-state for "\\.\COM3"
 
   J. Scott
-  last update: 11/26/2023
+  last update: 11/30/2026
 */
 
 #include <IRremote.h>
 #include <RTClib.h>
-#include <Oversample.h>
+#include "src/Oversample/Oversample.h"  // vendored copy, see src/Oversample/VENDORED.md
 
-// I'm not sure sure what this does 
+// ADC oversampler (14-bit readings from the 10-bit ADC)
 Oversample * sampler;
 
 // define RTC module
@@ -66,8 +66,49 @@ const int VOL_VALS[] = {0,16,48,64,80,112,128,144,176,192,208,240,256,272,304,32
 //const int VOL_VALS[] = {0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32, 34, 36, 38, 40, 42, 44, 46, 48, 50, 52, 54, 57, 62, 68, 73, 78, 83, 89, 94, 99, 104, 110, 115, 120, 125, 131, 136, 141, 146, 152, 157, 162, 167, 173, 178, 183, 188, 194, 199, 204, 209, 215, 220, 225, 230, 236, 241, 246, 261, 276, 290, 305, 320, 335, 349, 364, 379, 403, 427, 451, 475, 498, 522, 546, 570, 594, 618, 642, 666, 690, 713, 737, 761, 785, 809, 833, 857, 881, 905, 928, 952, 976, 1000, 1024};
 //const int VOL_VALS[] = {0,2,4,6,8,10,12,14,16,18,20,22,24,26,28,30,35,40,45,50,55,60,65,70,75,80,85,90,95,100,105,110,115,120,125,130,135,140,145,150,155,160,165,170,175,180,185,190,195,200,205,210,215,220,225,230,235,240,245,260,275,290,305,320,335,350,365,380,400,420,440,460,480,500,520,540,560,580,600,620,640,660,680,700,720,740,760,780,800,820,840,860,880,900,920,940,960,980,1000,1024};
 
+const int NUM_VALS = sizeof(VOL_VALS) / sizeof(VOL_VALS[0]);
+
+// hysteresis margin = step width / HYST_DIV, but never less than HYST_MIN counts (14-bit counts)
+const int HYST_DIV = 3;
+const int HYST_MIN = 6;
+
+// moving-average weight for new readings = 1 / 2^FILTER_SHIFT.
+// 0 = no filter (hysteresis alone handles bounce), 2 = 1/4 weight, 3 = 1/8 weight
+const int FILTER_SHIFT = 2;
+
+// filter bypass: if a new reading differs from the filtered value by more than this
+// many 14-bit counts, skip the filter (knob is moving). keep it above the noise level.
+const int FAST_THRESH = 16;
+
+// 1 = print raw/filtered readings and display number over serial (115200 baud) for tuning
+const int DEBUG_ADC = 0;
+
+// returns display number n such that VOL_VALS[n] <= rdg < VOL_VALS[n+1]
+int findIndex(long rdg) {
+  int n;
+  for (n = 0; n < NUM_VALS; n++) {
+    if (VOL_VALS[n] > rdg) break;
+  }
+  n -= 1;
+  if (n < 0) n = 0;
+  if (n > NUM_VALS - 1) n = NUM_VALS - 1;
+  return n;
+}
+
+// true if rdg has left step n's band by more than the hysteresis margin
+bool outsideBand(long rdg, int n) {
+  long lo = VOL_VALS[n];
+  long hi = (n < NUM_VALS - 1) ? VOL_VALS[n + 1] : 32767;
+  long step = (n < NUM_VALS - 1) ? (hi - lo) : (lo - VOL_VALS[n - 1]);
+  long h = step / HYST_DIV;
+  if (h < HYST_MIN) h = HYST_MIN;
+  return (rdg < lo - h) || (rdg >= hi + h);
+}
+
 // declare time constants
-const int MOTOR_MS = 20; //this is the number of milliseconds the motor will turn before it checks for a new IR input or turns the motor off -- effectively the resolution of a single remote volume button press
+const int MOTOR_MS = 20;       // motor run time (ms) for a single remote button press -- the resolution of one press
+const int MOTOR_HOLD_MS = 130; // motor run time (ms) after each repeat code while a button is held. must be longer than
+                               // the remote's repeat interval (~108 ms) so the motor runs continuously instead of in bursts
 
 // how many repeats of menu button before entering fun mode
 const int FUN_COUNTS = 15;
@@ -93,7 +134,10 @@ const int HR_MIN_MILS = 200;    // time btwn displaying hour and minute
 void setup() {
 
   // initialize sampler
-  sampler = new Oversample(VOL_IN, 14);
+  sampler = new Oversample(VOL_IN, 13);  // 13-bit chunks (64 conversions); 4 chunks are summed into a 14-bit reading
+  // the library sets the ADC prescaler to 16 (1 MHz ADC clock), which exceeds the
+  // 50-200 kHz range the ATmega328P needs for full 10-bit accuracy. restore 128 (125 kHz).
+  sampler->setPrescaler(7);
 
   // declare the multiplexer pins as output
   pinMode(TENS_A, OUTPUT);
@@ -120,7 +164,7 @@ void setup() {
   //analogReference(INTERNAL);
 
   // initialize serial for debug
-  Serial.begin(9600);
+  Serial.begin(115200);
 
   // initialize IR receiver
   IrReceiver.begin(IR, DISABLE_LED_FEEDBACK);
@@ -143,27 +187,20 @@ void setup() {
 void loop() {
 
   // initialize variables
-  unsigned long reading = 0;      // volume pot ADC reading
-  int numRdgs = 10;              // number of volume pot readings to average
-  int j;                          // index of volume array (also volume setting number to display)
-  int oldj = 200;                 // last index of volume array - set to impossible value at first to force display update
-  int k;                          // volume ADC reading counter
-  unsigned long avgRdg = 0;       // average reading
-  int lastRdg = 0;                // last volume ADC reading
-  int upd = 1;                    // update volume display flag
+  long reading = 0;               // filtered volume pot ADC reading (14-bit)
+  int oldj = 200;                 // last displayed volume number - set to impossible value at first to force display update
+  int upd = 1;                    // force volume display redraw flag
   
   long lastCode;                  // last IR code received
   long code;                      // current IR code
   long milliCount = 0;            // millisecond counter for stopping vol motor if remote codes stop coming in 
+  unsigned int motorTimeout = MOTOR_MS;  // how long the motor runs after the last IR code (MOTOR_MS or MOTOR_HOLD_MS)
   int funCount = 0;               // fun button repeat counter (must hold down a button to enter fun mode)
   
   int clockCount;                 // millisecond counter for timing clock display
   int clockMode = 0;              // clock mode flag
   int millisNow;                  // var for capturing current millisecond timer value
   int hr;                         // variable for storing hour so we can convert it from 24 hr to 12 hr mode
-  int single;                     // single ADC reading
-  double oversampled;             // oversampled ADC reading
-  long oversampledReading;        // final ADC reading
 
   // vars below convert clock time constants into accumulating time for state machine
   int clockTime1 = MIN_HR_MILS;                                    
@@ -186,61 +223,93 @@ void loop() {
     delayMicroseconds(100);
   }
 
+  // sliding window of the last 4 13-bit chunks (256 conversions total). summing them and
+  // shifting right by 1 gives a 14-bit reading that updates every chunk (~7 ms) instead of every ~27 ms
+  const int NUM_CHUNKS = 4;
+  long chunks[NUM_CHUNKS];
+  long chunkSum = 0;
+  int chunkPos = 0;
+  for (int c = 0; c < NUM_CHUNKS; c++) {
+    chunks[c] = sampler->readDecimated();
+    chunkSum += chunks[c];
+  }
+
+  // EMA filter state (fixed point). Seed with the first reading.
+  long filtAcc = (chunkSum >> 1) << FILTER_SHIFT;
+  int dispIdx = -1;               // currently displayed volume number (-1 = none yet)
+
   // main loop
   while (1) {
 
-    // get average reading
-    for (k = 0; k < numRdgs; k++) {
-      delayMicroseconds(260);              // max conversion time according to atmega328 datasheet
-      single = analogRead(VOL_IN);
-      oversampled = sampler->read();
-      oversampledReading = sampler->readDecimated();
-      avgRdg += oversampledReading;
+    // read one new 13-bit chunk (64 conversions, ~7 ms), replace the oldest in the window
+    long chunk = sampler->readDecimated();
+    chunkSum += chunk - chunks[chunkPos];
+    chunks[chunkPos] = chunk;
+    chunkPos = (chunkPos + 1) % NUM_CHUNKS;
+    long raw = chunkSum >> 1;     // 14-bit reading over the last 256 conversions
+
+    // adaptive exponential moving average: smooth small changes (noise),
+    // but jump straight to the new value when the knob is moving
+    long diff = raw - (filtAcc >> FILTER_SHIFT);
+    if (diff > FAST_THRESH || diff < -FAST_THRESH) {
+      filtAcc = raw << FILTER_SHIFT;
+    } else {
+      filtAcc += diff;
     }
-    reading = avgRdg / numRdgs;
-    avgRdg = 0;
+    reading = filtAcc >> FILTER_SHIFT;
 
-    int single = analogRead(VOL_IN);
-    double oversampled = sampler->read();
-    long reading = sampler->readDecimated();    
-
-    // set the update reading flag if we have a new reading
-    if (abs(reading - lastRdg) > 0) {
-      upd = 1;
-      lastRdg = reading;
-    }
-
-    // if update flag is set, find the value to display
+    // force a redraw when requested elsewhere (clock mode exit, fun mode)
     if (upd) {
-      for (j = 0; j < 100; j++) {    
-        if (VOL_VALS[j] > reading) {
-          break;
-        }
-      }
+      dispIdx = -1;
+      upd = 0;
+    }
 
-      // update display if display number has changed
-      if (j != oldj && !clockMode) {
-        dispNum(j - 1, 1);
-        oldj = j;
-        
-        // reset update flag
-        upd = 0;
+    // hysteresis: only recompute the index if the reading leaves the
+    // current step's band, widened by a margin on both sides
+    if (dispIdx < 0 || outsideBand(reading, dispIdx)) {
+      int newIdx = findIndex(reading);
+      if (newIdx != dispIdx) {
+        dispIdx = newIdx;
+        oldj = 200;               // mark display as stale
       }
+    }
+
+    if (oldj != dispIdx && !clockMode) {
+      dispNum(dispIdx, 1);
+      oldj = dispIdx;
+    }
+
+    if (DEBUG_ADC) {
+      Serial.print(raw);
+      Serial.print('\t');
+      Serial.print(reading);
+      Serial.print('\t');
+      Serial.println(dispIdx);
     }
 
     // check for remote codes and act accordingly
     if (IrReceiver.decode()) {
       milliCount = millis();
       code = IrReceiver.decodedIRData.decodedRawData;
-      if(code != REP_BTN || code == PLAY_BTN2) {  // play button generates 2 codes so ignore the second one
+      if (code == PLAY_BTN2 && (lastCode == PLAY_BTN1 || lastCode == CENTER_BTN1)) {
+        // play and center buttons send a second code (0xDE0487EE) right after the first one.
+        // ignore it so lastCode stays PLAY_BTN1 and the repeat codes still count toward fun mode.
+        // (the old slower loop usually missed this second code, which hid the bug)
+      }
+      else if (code != REP_BTN) {
         lastCode = code;
+        if (code == PLAY_BTN1) {
+          funCount = 0;                   // new press: start counting repeats from zero
+        }
       }
       else {
         if (lastCode == UP_BTN) {
           goUp();
+          motorTimeout = MOTOR_HOLD_MS;   // button held: keep running until repeats stop
         }
         if (lastCode == DOWN_BTN) {
           goDown();
+          motorTimeout = MOTOR_HOLD_MS;
         }
         if (lastCode == PLAY_BTN1) {
           funCount += 1;
@@ -252,10 +321,14 @@ void loop() {
           }
         }
       }
-      if(code == UP_BTN)
+      if(code == UP_BTN) {
         goUp();
-      if(code == DOWN_BTN)
+        motorTimeout = MOTOR_MS;          // single press: short burst
+      }
+      if(code == DOWN_BTN) {
         goDown();
+        motorTimeout = MOTOR_MS;
+      }
       if(code == MENU_BTN) {
         if (clockMode) {
           clockMode = 0;
@@ -271,15 +344,13 @@ void loop() {
     }
 
     // stop motor if we haven't received an IR code
-    if (millis() - milliCount > MOTOR_MS) {
+    if (millis() - milliCount > motorTimeout) {
       stopMotor();
     }
 
-    // get current time
-    DateTime now = rtc.now();
-
     // state machine for displaying hours and minutes
     if (clockMode) {
+      DateTime now = rtc.now();   // only read the RTC (I2C) when it's needed
       millisNow = millis() - clockCount;
       if (millisNow < clockTime1) {
         dispBlank();
